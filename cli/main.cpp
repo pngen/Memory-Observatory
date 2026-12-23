@@ -6,9 +6,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "memory_observatory/compare.h"
@@ -73,6 +77,49 @@ std::vector<Observation> run_observe(Observatory& obs, std::uint64_t seed,
   return out;
 }
 
+struct Command {
+  const char* name;
+  int arguments;                      // how many it takes besides its options
+  std::vector<std::string> numbers;   // options with a whole number
+  std::vector<std::string> switches;
+};
+
+// Checks the command line of a known command. Returns false after a message for
+// anything the command does not take: an option that is ignored misleads.
+bool read_options(int argc, char** argv, std::map<std::string, std::uint64_t>& numbers) {
+  static const Command commands[] = {
+      {"info", 0, {}, {}}, {"providers", 0, {}, {}}, {"domains", 0, {}, {}}, {"observe", 0, {}, {}},
+      {"snapshot", 0, {}, {"--json"}}, {"watch", 0, {"--count", "--interval"}, {}},
+      {"timeline", 0, {"--domain"}, {}}, {"diagnostics", 0, {}, {}}, {"explain", 1, {}, {}},
+      {"trace-record", 1, {}, {}}, {"trace-inspect", 1, {}, {}}, {"trace-replay", 1, {}, {}},
+      {"compare", 2, {}, {"--json", "--csv"}}, {"report", 0, {}, {"--json", "--csv"}}, {"benchmark", 0, {}, {}}};
+  const auto has = [](const std::vector<std::string>& list, const std::string& s) {
+    return std::find(list.begin(), list.end(), s) != list.end();
+  };
+  for (const Command& c : commands) {
+    if (std::string(argv[1]) != c.name) continue;
+    int arguments = 0;
+    for (int i = 2; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (has(c.switches, a)) continue;
+      if (has(c.numbers, a)) {
+        const std::string text = i + 1 < argc ? argv[++i] : "";
+        if (text.empty() || text.size() > 18 || text.find_first_not_of("0123456789") != std::string::npos) {
+          std::fprintf(stderr, "%s needs a whole number\n", a.c_str());
+          return false;
+        }
+        numbers[a] = std::strtoull(text.c_str(), nullptr, 10);
+        continue;
+      }
+      if (a.rfind("--", 0) == 0 || ++arguments > c.arguments) {
+        std::fprintf(stderr, "%s does not take '%s'\n", c.name, a.c_str());
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -85,6 +132,12 @@ int main(int argc, char** argv) {
     print_help();
     return 0;
   }
+
+  for (int i = 2; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--help") == 0) { print_help(); return 0; }
+  }
+  std::map<std::string, std::uint64_t> options;
+  if (!read_options(argc, argv, options)) return 2;
 
   if (cmd == "info") return cmd_info();
 
@@ -149,18 +202,15 @@ int main(int argc, char** argv) {
   }
 
   if (cmd == "watch") {
-    std::uint64_t count = 5;
-    std::uint64_t interval_ms = 100;
-    for (int i = 2; i < argc; ++i) {
-      if (std::strcmp(argv[i], "--count") == 0 && i + 1 < argc) count = std::strtoull(argv[++i], nullptr, 10);
-      if (std::strcmp(argv[i], "--interval") == 0 && i + 1 < argc) interval_ms = std::strtoull(argv[++i], nullptr, 10);
-    }
+    const std::uint64_t count = options.count("--count") ? options["--count"] : 5;
+    const std::uint64_t interval_ms = std::min<std::uint64_t>(options.count("--interval") ? options["--interval"] : 100, 86400000);
     Observatory obs;
     Sampler sampler(obs);
     auto prov = make_synthetic_provider("watch", 1, DomainKind::kHostRam);
     if (!prov) { std::fprintf(stderr, "provider unavailable\n"); return 1; }
     (void)sampler.add_provider(std::move(prov), "host");
     for (std::uint64_t i = 0; i < count; ++i) {
+      if (i != 0) std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
       (void)sampler.collect_once();
       auto c = obs.counters();
       std::printf("tick %llu: retained=%llu\n", (unsigned long long)(i + 1),
@@ -184,13 +234,10 @@ int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: explain <code>\n"); return 2; }
     DiagnosticCode code = DiagnosticCode::kNone;
     const std::string s = argv[2];
-    // Map a few common codes; unknown -> nearest by name.
-    if (s == "possible_leak_pattern") code = DiagnosticCode::kPossibleLeakPattern;
-    else if (s == "near_capacity") code = DiagnosticCode::kNearCapacity;
-    else if (s == "stale_telemetry") code = DiagnosticCode::kStaleTelemetry;
-    else if (s == "sustained_capacity_growth") code = DiagnosticCode::kSustainedCapacityGrowth;
-    else if (s == "queue_overflow") code = DiagnosticCode::kQueueOverflow;
-    else { std::fprintf(stderr, "unknown diagnostic code '%s'\n", s.c_str()); return 2; }
+    for (int i = 1; i <= static_cast<int>(DiagnosticCode::kDivergentSourceObservations); ++i) {
+      if (s == to_string(static_cast<DiagnosticCode>(i))) code = static_cast<DiagnosticCode>(i);
+    }
+    if (code == DiagnosticCode::kNone) { std::fprintf(stderr, "unknown diagnostic code '%s'\n", s.c_str()); return 2; }
     Observatory obs;
     (void)run_observe(obs, 5, 40);
     auto ex = obs.explain(code);
@@ -204,6 +251,7 @@ int main(int argc, char** argv) {
     Observatory obs;
     (void)run_observe(obs, 9, 30);
     TimelineFilter tf;
+    if (options.count("--domain")) tf.domain = DomainId{options["--domain"]};
     auto tl = obs.query_timeline(tf);
     if (!tl.ok()) { std::fprintf(stderr, "timeline query failed\n"); return 1; }
     std::printf("%zu timeline entries:\n", tl.value().size());
@@ -227,6 +275,8 @@ int main(int argc, char** argv) {
     if (!bin.ok()) { std::fprintf(stderr, "serialize failed\n"); return 1; }
     std::ofstream f(argv[2], std::ios::binary);
     f.write(reinterpret_cast<const char*>(bin.value().data()), bin.value().size());
+    f.close();
+    if (!f) { std::fprintf(stderr, "cannot write %s\n", argv[2]); return 1; }
     std::printf("recorded %zu records to %s\n", tr.value().size(), argv[2]);
     return 0;
   }

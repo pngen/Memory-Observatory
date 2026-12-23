@@ -3,11 +3,13 @@
 
 #include "memory_observatory/trace.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <string_view>
@@ -17,6 +19,11 @@ namespace memory_observatory {
 namespace {
 
 constexpr std::size_t kHeaderSize = 24;
+
+// Header flag: every record is followed by the rest of its provenance, its own
+// confidence and freshness and the annotations of its event. Traces written
+// before the flag existed have a zero here.
+constexpr std::uint32_t kFlagFullRecords = 1;
 
 // Whether a decoded integer is one of an enum's values. Every enum a trace
 // carries counts up from zero, so its last enumerator bounds the range.
@@ -136,6 +143,111 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t n) {
   return crc ^ 0xffffffffu;
 }
 
+// What a reader refuses under the default limits is not written in the first
+// place: such a recording would be lost, and nobody would know until it is read.
+Error check_writable(const Trace& trace) {
+  const TraceLimits limits;
+  const auto text = [&](const std::string& s) { return s.size() <= limits.max_string_bytes; };
+  const auto notes = [&](const auto& list) {
+    if (list.size() > limits.max_annotation_count) return false;
+    for (const auto& [key, value] : list) {
+      if (key.size() > limits.max_annotation_bytes || value.size() > limits.max_annotation_bytes) return false;
+    }
+    return true;
+  };
+  if (trace.records.size() > limits.max_records || !notes(trace.annotations) || !text(trace.format) ||
+      !text(trace.capture_machine) || !text(trace.capture_toolchain) || !text(trace.capture_os) ||
+      !text(trace.capture_arch) || !text(trace.capture_mechanism)) {
+    return make_error(ErrorCode::kBoundExceeded, "trace exceeds the limits a reader applies");
+  }
+  for (const auto& rec : trace.records) {
+    const Observation& o = rec.observation;
+    const Provenance& p = o.provenance;
+    const auto* e = std::get_if<Event>(&o.payload);
+    const auto* t = std::get_if<TransferState>(&o.payload);
+    if (o.timestamp.monotonic.nanoseconds() < 0 || (t && t->duration && t->duration->negative())) {
+      return make_error(ErrorCode::kInvalidTimestamp, "negative time in a trace record");
+    }
+    if (!notes(o.annotations) || !notes(p.annotations) || !text(p.source_name) || !text(p.provider_version) ||
+        !text(p.process) || !text(p.runtime_version) || !text(p.toolchain) || !text(p.os) || !text(p.architecture) ||
+        !text(p.driver_version) || !text(p.capture_session) || (p.machine_id && !text(*p.machine_id)) ||
+        (p.accelerator && !text(*p.accelerator)) || (e && (!notes(e->annotations) || (e->message && !text(*e->message))))) {
+      return make_error(ErrorCode::kBoundExceeded, "trace record exceeds the limits a reader applies");
+    }
+  }
+  return Error{};
+}
+
+template <typename List>
+void write_pairs(BinaryWriter& w, const List& list) {
+  w.u32(static_cast<std::uint32_t>(list.size()));
+  for (const auto& [key, value] : list) { w.blob(key); w.blob(value); }
+}
+
+template <typename List>
+bool read_pairs(BinaryReader& r, List& list, const TraceLimits& limits) {
+  std::uint32_t n = 0;
+  if (!r.u32(n) || n > limits.max_annotation_count) return false;
+  for (std::uint32_t i = 0; i < n; ++i) {
+    std::string key, value;
+    if (!r.blob(key, limits.max_annotation_bytes) || !r.blob(value, limits.max_annotation_bytes)) return false;
+    list.push_back({std::move(key), std::move(value)});
+  }
+  return true;
+}
+
+void write_freshness(BinaryWriter& w, const Freshness& f) {
+  w.u8(f.age ? 1 : 0); w.i64(f.age ? f.age->nanoseconds() : 0); w.u8(f.stale ? 1 : 0);
+}
+
+bool read_freshness(BinaryReader& r, Freshness& f) {
+  std::uint8_t has_age = 0, stale = 0;
+  std::int64_t age = 0;
+  if (!r.u8(has_age) || !r.i64(age) || !r.u8(stale)) return false;
+  if (has_age) f.age = Duration{age};
+  f.stale = stale != 0;
+  return true;
+}
+
+void write_rest(BinaryWriter& w, const Observation& o) {
+  const Provenance& p = o.provenance;
+  w.odou(o.confidence.valid() ? std::optional<double>{o.confidence.score()} : std::nullopt);
+  write_freshness(w, o.freshness);
+  write_freshness(w, p.freshness);
+  w.u64(p.source.value());
+  for (const std::string* s : {&p.provider_version, &p.process, &p.runtime_version, &p.toolchain, &p.os,
+                               &p.architecture, &p.driver_version, &p.capture_session}) w.blob(*s);
+  w.u8(p.accelerator ? 1 : 0);
+  w.blob(p.accelerator ? *p.accelerator : std::string());
+  w.u8(p.synthetic ? 1 : 0);
+  write_pairs(w, p.annotations);
+  const auto* e = std::get_if<Event>(&o.payload);
+  write_pairs(w, e ? e->annotations : std::vector<Annotation>{});
+}
+
+bool read_rest(BinaryReader& r, Observation& o, const TraceLimits& limits) {
+  Provenance& p = o.provenance;
+  std::optional<double> confidence;
+  std::uint64_t source = 0;
+  if (!r.odou(confidence) || (confidence && !(*confidence >= 0.0 && *confidence <= 1.0)) ||
+      !read_freshness(r, o.freshness) || !read_freshness(r, p.freshness) || !r.u64(source)) return false;
+  if (confidence) o.confidence = Confidence{*confidence};
+  p.source = SourceId{source};
+  for (std::string* s : {&p.provider_version, &p.process, &p.runtime_version, &p.toolchain, &p.os,
+                         &p.architecture, &p.driver_version, &p.capture_session}) {
+    if (!r.blob(*s, limits.max_string_bytes)) return false;
+  }
+  std::uint8_t has_accelerator = 0, synthetic = 0;
+  std::string accelerator;
+  if (!r.u8(has_accelerator) || !r.blob(accelerator, limits.max_string_bytes) || !r.u8(synthetic)) return false;
+  if (has_accelerator) p.accelerator = std::move(accelerator);
+  p.synthetic = synthetic != 0;
+  std::vector<Annotation> of_event;
+  if (!read_pairs(r, p.annotations, limits) || !read_pairs(r, of_event, limits)) return false;
+  if (auto* e = std::get_if<Event>(&o.payload)) e->annotations = std::move(of_event);
+  return true;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -143,11 +255,12 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t n) {
 // ============================================================================
 
 Result<std::vector<std::uint8_t>> serialize_trace_binary(const Trace& trace) {
+  if (const Error e = check_writable(trace); !e.ok()) return Result<std::vector<std::uint8_t>>{e};
   BinaryWriter w;
   w.u32(kTraceMagic);
   w.u32(kTraceFormatVersion);
   w.u32(1);          // little-endian
-  w.u32(0);          // reserved
+  w.u32(kFlagFullRecords);
   w.u64(static_cast<std::uint64_t>(trace.records.size()));
   w.u64(trace.session == SessionId{} ? 0 : trace.session.value());
   w.u64(trace.id == TraceId{} ? 0 : trace.id.value());
@@ -230,6 +343,7 @@ Result<std::vector<std::uint8_t>> serialize_trace_binary(const Trace& trace) {
 
     w.u32(static_cast<std::uint32_t>(o.annotations.size()));
     for (const auto& a : o.annotations) { w.blob(a.key); w.blob(a.value); }
+    write_rest(w, o);
   }
 
   std::vector<std::uint8_t> body = w.data();
@@ -280,6 +394,7 @@ Result<Trace> deserialize_trace_binary(const std::uint8_t* data, std::size_t siz
   if (version != kTraceFormatVersion) return fail<Trace>(ErrorCode::kUnsupportedVersion, "unsupported version");
   // Every field is decoded little-endian, so that is the only flag accepted.
   if (endian != 1) return fail<Trace>(ErrorCode::kIncompatibleVersion, "unsupported byte order");
+  if (reserved > kFlagFullRecords) return fail<Trace>(ErrorCode::kIncompatibleVersion, "unknown header flags");
   std::uint64_t count = 0;
   if (!r.u64(count) || count > limits.max_records) {
     return fail<Trace>(ErrorCode::kBoundExceeded, "record count bound");
@@ -385,6 +500,7 @@ Result<Trace> deserialize_trace_binary(const std::uint8_t* data, std::size_t siz
       if (!r.blob(a.key, limits.max_annotation_bytes) || !r.blob(a.value, limits.max_annotation_bytes)) return fail<Trace>(ErrorCode::kMalformedInput, "bad obs annotation");
       o.annotations.push_back(std::move(a));
     }
+    if (reserved == kFlagFullRecords && !read_rest(r, o, limits)) return fail<Trace>(ErrorCode::kMalformedInput, "bad record details");
     trace.records.push_back(std::move(rec));
   }
   if (!r.empty()) {
@@ -444,11 +560,10 @@ std::string json_esc(std::string_view s) {
 
 std::string json_num(double v) {
   if (!std::isfinite(v)) return "null";
-  std::ostringstream os;
-  os.setf(std::ios::fixed);
-  os.precision(6);
-  os << v;
-  return os.str();
+  // The shortest text that reads back as the same value, in any locale.
+  char text[32];
+  const auto end = std::to_chars(text, text + sizeof(text), v).ptr;
+  return std::string(text, end);
 }
 
 void emit(const JsonNode& n, std::ostringstream& os) {
@@ -578,10 +693,8 @@ class JsonParser {
       while (pos_ < s_.size() && (s_[pos_] >= '0' && s_[pos_] <= '9')) ++pos_;
     }
     const std::string text(s_.data() + start, pos_ - start);
-    try {
-      out.kind = JsonNode::K::Num;
-      out.num = std::stod(text);
-    } catch (...) {
+    out.kind = JsonNode::K::Num;
+    if (std::from_chars(text.data(), text.data() + text.size(), out.num).ec != std::errc()) {
       return fail<JsonNode>(ErrorCode::kMalformedInput, "number overflow");
     }
     if (whole) {
@@ -780,9 +893,24 @@ std::string payload_type_name(std::size_t idx) {
   return "none";
 }
 
+template <typename List>
+JsonNode j_pairs(const List& list) {
+  JsonNode out = JsonNode::make_arr();
+  for (const auto& [key, value] : list) {
+    JsonNode pair = JsonNode::make_obj();
+    pair.obj.emplace_back("k", j_str(key));
+    pair.obj.emplace_back("v", j_str(value));
+    out.arr.push_back(std::move(pair));
+  }
+  return out;
+}
+
 JsonNode build_payload(const Observation& o) {
   const std::size_t pi = o.payload.index();
   JsonNode node = JsonNode::make_obj();
+  const auto addnum = [&](const char* k, const std::optional<std::uint64_t>& v) {
+    node.obj.emplace_back(k, v ? j_uint(*v) : j_null());
+  };
   node.obj.emplace_back("type", j_str(payload_type_name(pi)));
   if (const auto* ms = std::get_if<MetricSample>(&o.payload)) {
     if (const auto* g = std::get_if<GaugeSample>(ms)) {
@@ -799,6 +927,10 @@ JsonNode build_payload(const Observation& o) {
       node.obj.emplace_back("kind", j_str(to_string(d->kind)));
       const DistributionSummary& s = d->summary;
       node.obj.emplace_back("mean", s.mean ? j_num(*s.mean) : j_null());
+      node.obj.emplace_back("min", s.min ? j_num(*s.min) : j_null());
+      node.obj.emplace_back("max", s.max ? j_num(*s.max) : j_null());
+      node.obj.emplace_back("p50", s.p50 ? j_num(*s.p50) : j_null());
+      node.obj.emplace_back("p90", s.p90 ? j_num(*s.p90) : j_null());
       node.obj.emplace_back("p95", s.p95 ? j_num(*s.p95) : j_null());
       node.obj.emplace_back("p99", s.p99 ? j_num(*s.p99) : j_null());
       node.obj.emplace_back("count", s.count ? j_uint(*s.count) : j_null());
@@ -808,6 +940,7 @@ JsonNode build_payload(const Observation& o) {
     node.obj.emplace_back("severity", j_str(to_string(e->severity)));
     node.obj.emplace_back("esource", j_str(to_string(e->source)));
     node.obj.emplace_back("message", e->message ? j_str(*e->message) : j_null());
+    if (!e->annotations.empty()) node.obj.emplace_back("annotations", j_pairs(e->annotations));
   } else if (const auto* ds = std::get_if<DomainState>(&o.payload)) {
     node.obj.emplace_back("domain", j_uint(ds->domain.value()));
     const DomainCapacity& cap = ds->capacity;
@@ -822,8 +955,57 @@ JsonNode build_payload(const Observation& o) {
   } else if (const auto* ps = std::get_if<PressureState>(&o.payload)) {
     node.obj.emplace_back("level", ps->level ? j_num(*ps->level) : j_null());
     node.obj.emplace_back("available", ps->available ? j_uint(*ps->available) : j_null());
+  } else if (const auto* os = std::get_if<ObjectState>(&o.payload)) {
+    node.obj.emplace_back("kind", j_str(to_string(os->kind)));
+    addnum("size", os->size); addnum("resident", os->resident);
+  } else if (const auto* rs = std::get_if<ResidencyState>(&o.payload)) {
+    addnum("resident", rs->resident); addnum("total", rs->total);
+  } else if (const auto* ts = std::get_if<TransferState>(&o.payload)) {
+    addnum("moved", ts->moved);
+    node.obj.emplace_back("duration", ts->duration ? j_int(ts->duration->nanoseconds()) : j_null());
+  } else if (const auto* as = std::get_if<AllocationState>(&o.payload)) {
+    addnum("allocated", as->allocated); addnum("freed", as->freed);
+    addnum("alloc_count", as->alloc_count); addnum("free_count", as->free_count);
+  } else if (const auto* rc = std::get_if<ReclaimState>(&o.payload)) {
+    addnum("reclaimed", rc->reclaimed); addnum("event_count", rc->event_count);
+  } else if (const auto* cs = std::get_if<CacheState>(&o.payload)) {
+    addnum("resident", cs->resident); addnum("evicted", cs->evicted); addnum("evict_count", cs->evict_count);
+  } else if (const auto* sys = std::get_if<SystemState>(&o.payload)) {
+    addnum("total_physical", sys->total_physical); addnum("total_available", sys->total_available);
+    addnum("total_committed", sys->total_committed); addnum("total_paged_pool", sys->total_paged_pool);
   }
   return node;
+}
+
+JsonNode build_freshness(const Freshness& f) {
+  JsonNode node = JsonNode::make_obj();
+  node.obj.emplace_back("age", f.age ? j_int(f.age->nanoseconds()) : j_null());
+  node.obj.emplace_back("stale", j_bool(f.stale));
+  return node;
+}
+
+// The parts of a record that are often not set. One that is absent has its
+// default value.
+void build_details(const Observation& o, JsonNode& rec) {
+  const auto id = [&](const char* k, const auto& v) { if (v) rec.obj.emplace_back(k, j_uint(v->value())); };
+  id("object", o.object); id("process", o.process); id("device", o.device); id("worker", o.worker);
+  if (o.confidence.valid()) rec.obj.emplace_back("observation_confidence", j_num(o.confidence.score()));
+  if (!(o.freshness == Freshness{})) rec.obj.emplace_back("freshness", build_freshness(o.freshness));
+  const Provenance& p = o.provenance;
+  JsonNode node = JsonNode::make_obj();
+  const auto text = [&](const char* k, const std::string& s) { if (!s.empty()) node.obj.emplace_back(k, j_str(s)); };
+  if (p.source.valid()) node.obj.emplace_back("source", j_uint(p.source.value()));
+  text("source_name", p.source_name); text("provider_version", p.provider_version);
+  if (p.machine_id) node.obj.emplace_back("machine_id", j_str(*p.machine_id));
+  text("process", p.process); text("runtime_version", p.runtime_version); text("toolchain", p.toolchain);
+  text("os", p.os); text("architecture", p.architecture);
+  if (p.accelerator) node.obj.emplace_back("accelerator", j_str(*p.accelerator));
+  text("driver_version", p.driver_version); text("capture_session", p.capture_session);
+  if (p.wall_clock_trusted) node.obj.emplace_back("wall_clock_trusted", j_bool(true));
+  if (p.synthetic) node.obj.emplace_back("synthetic", j_bool(true));
+  if (!(p.freshness == Freshness{})) node.obj.emplace_back("freshness", build_freshness(p.freshness));
+  if (!p.annotations.empty()) node.obj.emplace_back("annotations", j_pairs(p.annotations));
+  if (!node.obj.empty()) rec.obj.emplace_back("provenance", std::move(node));
 }
 
 JsonNode build_record_obs(const Observation& o) {
@@ -848,6 +1030,7 @@ JsonNode build_record_obs(const Observation& o) {
     ann.arr.push_back(std::move(an));
   }
   rec.obj.emplace_back("annotations", std::move(ann));
+  build_details(o, rec);
   return rec;
 }
 
@@ -983,26 +1166,84 @@ ErrorCode read_enum(const JsonNode& obj, std::string_view key, E last, E& out) {
   return ErrorCode::kInvalidEnum;
 }
 
-ErrorCode read_annotations(const JsonNode& obj, const TraceLimits& limits,
-                           std::vector<Annotation>& out) {
+template <typename IdType>
+ErrorCode read_optional_id(const JsonNode& obj, std::string_view key,
+                           std::optional<IdType>& out) {
+  std::optional<std::uint64_t> value;
+  const ErrorCode code = read_optional_u64(obj, key, value);
+  if (code == ErrorCode::kNone && value) out = IdType{*value};
+  return code;
+}
+
+ErrorCode read_optional_string(const JsonNode& obj, std::string_view key,
+                               std::size_t max_bytes, std::optional<std::string>& out) {
+  std::string value;
+  bool present = false;
+  const ErrorCode code = read_string(obj, key, max_bytes, value, &present);
+  if (code == ErrorCode::kNone && present) out = std::move(value);
+  return code;
+}
+
+ErrorCode read_freshness(const JsonNode& obj, Freshness& out) {
+  const JsonNode* v = given(obj, "freshness");
+  if (!v) return ErrorCode::kNone;
+  if (v->kind != JsonNode::K::Obj) return ErrorCode::kMalformedInput;
+  std::int64_t age = 0;
+  bool has_age = false;
+  const ErrorCode code = first_of({read_i64(*v, "age", age, &has_age), read_bool(*v, "stale", out.stale)});
+  if (code == ErrorCode::kNone && has_age) out.age = Duration{age};
+  return code;
+}
+
+template <typename List>
+ErrorCode read_annotations(const JsonNode& obj, const TraceLimits& limits, List& out) {
   const JsonNode* v = given(obj, "annotations");
   if (!v) return ErrorCode::kNone;
   if (v->kind != JsonNode::K::Arr) return ErrorCode::kMalformedInput;
   if (v->arr.size() > limits.max_annotation_count) return ErrorCode::kBoundExceeded;
   for (const auto& a : v->arr) {
     if (a.kind != JsonNode::K::Obj) return ErrorCode::kMalformedInput;
-    Annotation x;
+    std::string key, value;
     const ErrorCode code = first_of(
-        {read_string(a, "k", limits.max_annotation_bytes, x.key),
-         read_string(a, "v", limits.max_annotation_bytes, x.value)});
+        {read_string(a, "k", limits.max_annotation_bytes, key),
+         read_string(a, "v", limits.max_annotation_bytes, value)});
     if (code != ErrorCode::kNone) return code;
-    out.push_back(std::move(x));
+    out.push_back({std::move(key), std::move(value)});
   }
   return ErrorCode::kNone;
 }
 
-// Reads back what build_payload() writes. The state payloads the writer gives
-// no fields for keep their type, with every field unknown.
+ErrorCode read_details(const JsonNode& node, const TraceLimits& limits, Observation& o) {
+  std::optional<double> confidence;
+  ErrorCode code = first_of(
+      {read_optional_id(node, "object", o.object), read_optional_id(node, "process", o.process),
+       read_optional_id(node, "device", o.device), read_optional_id(node, "worker", o.worker),
+       read_optional_double(node, "observation_confidence", confidence), read_freshness(node, o.freshness)});
+  if (code != ErrorCode::kNone) return code;
+  if (confidence && !(*confidence >= 0.0 && *confidence <= 1.0)) return ErrorCode::kMalformedInput;
+  if (confidence) o.confidence = Confidence{*confidence};
+  const JsonNode* v = given(node, "provenance");
+  if (!v) return ErrorCode::kNone;
+  if (v->kind != JsonNode::K::Obj) return ErrorCode::kMalformedInput;
+  Provenance& p = o.provenance;
+  const std::size_t max = limits.max_string_bytes;
+  std::uint64_t source = 0;
+  code = first_of(
+      {read_u64(*v, "source", source), read_string(*v, "source_name", max, p.source_name),
+       read_string(*v, "provider_version", max, p.provider_version),
+       read_optional_string(*v, "machine_id", max, p.machine_id), read_string(*v, "process", max, p.process),
+       read_string(*v, "runtime_version", max, p.runtime_version), read_string(*v, "toolchain", max, p.toolchain),
+       read_string(*v, "os", max, p.os), read_string(*v, "architecture", max, p.architecture),
+       read_optional_string(*v, "accelerator", max, p.accelerator),
+       read_string(*v, "driver_version", max, p.driver_version),
+       read_string(*v, "capture_session", max, p.capture_session),
+       read_bool(*v, "wall_clock_trusted", p.wall_clock_trusted), read_bool(*v, "synthetic", p.synthetic),
+       read_freshness(*v, p.freshness), read_annotations(*v, limits, p.annotations)});
+  p.source = SourceId{source};
+  return code;
+}
+
+// Reads back what build_payload() writes. A field that is absent is unknown.
 ErrorCode read_payload(const JsonNode& p, const TraceLimits& limits,
                        ObservationPayload& out) {
   if (p.kind != JsonNode::K::Obj) return ErrorCode::kMalformedInput;
@@ -1063,7 +1304,8 @@ ErrorCode read_payload(const JsonNode& p, const TraceLimits& limits,
         {read_enum(p, "etype", EventType::kOther, ev.type),
          read_enum(p, "severity", EventSeverity::kCritical, ev.severity),
          read_enum(p, "esource", EventSource::kSystem, ev.source),
-         read_string(p, "message", limits.max_string_bytes, message, &has_message)});
+         read_string(p, "message", limits.max_string_bytes, message, &has_message),
+         read_annotations(p, limits, ev.annotations)});
     if (code != ErrorCode::kNone) return code;
     if (has_message) ev.message = std::move(message);
     out = std::move(ev);
@@ -1097,13 +1339,54 @@ ErrorCode read_payload(const JsonNode& p, const TraceLimits& limits,
     out = ps;
     return ErrorCode::kNone;
   }
-  if (type == "object_state") { out = ObjectState{}; return ErrorCode::kNone; }
-  if (type == "residency_state") { out = ResidencyState{}; return ErrorCode::kNone; }
-  if (type == "transfer_state") { out = TransferState{}; return ErrorCode::kNone; }
-  if (type == "allocation_state") { out = AllocationState{}; return ErrorCode::kNone; }
-  if (type == "reclaim_state") { out = ReclaimState{}; return ErrorCode::kNone; }
-  if (type == "cache_state") { out = CacheState{}; return ErrorCode::kNone; }
-  if (type == "system_state") { out = SystemState{}; return ErrorCode::kNone; }
+  const auto num = [&](const char* key, std::optional<std::uint64_t>& v) { return read_optional_u64(p, key, v); };
+  if (type == "object_state") {
+    ObjectState s;
+    code = first_of({read_enum(p, "kind", MemoryKind::kOther, s.kind), num("size", s.size), num("resident", s.resident)});
+    out = s;
+    return code;
+  }
+  if (type == "residency_state") {
+    ResidencyState s;
+    code = first_of({num("resident", s.resident), num("total", s.total)});
+    out = s;
+    return code;
+  }
+  if (type == "transfer_state") {
+    TransferState s;
+    std::int64_t duration = 0;
+    bool has_duration = false;
+    code = first_of({num("moved", s.moved), read_i64(p, "duration", duration, &has_duration)});
+    if (code == ErrorCode::kNone && duration < 0) return ErrorCode::kInvalidTimestamp;
+    if (has_duration) s.duration = Duration{duration};
+    out = s;
+    return code;
+  }
+  if (type == "allocation_state") {
+    AllocationState s;
+    code = first_of({num("allocated", s.allocated), num("freed", s.freed), num("alloc_count", s.alloc_count), num("free_count", s.free_count)});
+    out = s;
+    return code;
+  }
+  if (type == "reclaim_state") {
+    ReclaimState s;
+    code = first_of({num("reclaimed", s.reclaimed), num("event_count", s.event_count)});
+    out = s;
+    return code;
+  }
+  if (type == "cache_state") {
+    CacheState s;
+    code = first_of({num("resident", s.resident), num("evicted", s.evicted), num("evict_count", s.evict_count)});
+    out = s;
+    return code;
+  }
+  if (type == "system_state") {
+    SystemState s;
+    code = first_of({num("total_physical", s.total_physical), num("total_available", s.total_available),
+                     num("total_committed", s.total_committed), num("total_paged_pool", s.total_paged_pool)});
+    out = s;
+    return code;
+  }
   return ErrorCode::kInvalidEnum;
 }
 
@@ -1140,13 +1423,15 @@ ErrorCode read_record(const JsonNode& node, const TraceLimits& limits,
   if (confidence) o.provenance.confidence = Confidence{*confidence};
   if (const JsonNode* p = given(node, "payload")) {
     code = read_payload(*p, limits, o.payload);
+    if (code != ErrorCode::kNone) return code;
   }
-  return code;
+  return read_details(node, limits, o);
 }
 
 }  // namespace
 
 Result<std::string> serialize_trace_json(const Trace& trace) {
+  if (const Error e = check_writable(trace); !e.ok()) return Result<std::string>{e};
   JsonNode root = JsonNode::make_obj();
   root.obj.emplace_back("magic", j_str(trace.format));
   root.obj.emplace_back("version", j_int(trace.version));
@@ -1171,6 +1456,7 @@ Result<std::string> serialize_trace_json(const Trace& trace) {
   }
   root.obj.emplace_back("records", std::move(recs));
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   emit(root, os);
   return ok(os.str());
 }

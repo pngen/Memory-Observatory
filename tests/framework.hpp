@@ -42,8 +42,12 @@ inline void check(bool ok, const char* expr, const char* file, int line) {
   }
 }
 
-inline int run_all() {
+// With a name only the test of exactly that name runs.
+inline int run_all(const std::string& only = {}) {
+  int ran = 0;
   for (auto& t : registry()) {
+    if (!only.empty() && only != t.name) continue;
+    ++ran;
     current() = t.name;
     std::printf("[ RUN ] %s\n", t.name);
     std::fflush(stdout);
@@ -58,7 +62,7 @@ inline int run_all() {
     std::fflush(stdout);
   }
   std::printf("\n%d checks, %d failures\n", checks(), failures());
-  return failures() == 0 ? 0 : 1;
+  return failures() == 0 && ran != 0 ? 0 : 1;
 }
 
 }  // namespace mo_test

@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -345,21 +346,22 @@ std::vector<Diagnostic> run_diagnostics(
         continue;
       }
       const std::size_t n = series.size();
-      const double first = series.front().v;
       const double last = series.back().v;
-      const double growth = last - first;
-      const double frac = std::fabs(first) > 1e-9 ? growth / std::fabs(first) : 0.0;
-
-      // Sustained growth: monotonic non-decreasing over the window.
-      bool monotonic_up = true;
-      for (std::size_t i = 1; i < n; ++i) {
-        if (series[i].v < series[i - 1].v - 1e-9) {
-          monotonic_up = false;
-          break;
+      const auto rises_from = [&](std::size_t from) {
+        for (std::size_t i = from + 1; i < n; ++i) {
+          if (series[i].v < series[i - 1].v - 1e-9) return false;
         }
-      }
-      if (monotonic_up && growth > 0 &&
-          frac >= cfg.sustained_growth_ratio * static_cast<double>(n)) {
+        return true;
+      };
+
+      // Sustained growth: monotonic non-decreasing over the last window_samples.
+      // What the series did before them does not hide the trend.
+      const std::size_t window = std::min(n, std::max<std::size_t>(cfg.window_samples, 2));
+      const double first = series[n - window].v;
+      const double recent_growth = last - first;
+      const double frac = std::fabs(first) > 1e-9 ? recent_growth / std::fabs(first) : 0.0;
+      if (recent_growth > 0 && rises_from(n - window) &&
+          frac >= cfg.sustained_growth_ratio * static_cast<double>(window)) {
         Diagnostic d = make_diagnostic(
             DiagnosticCode::kSustainedCapacityGrowth, DiagnosticSeverity::kWarning,
             DiagnosticKind::kDerivedStatistic,
@@ -368,16 +370,16 @@ std::vector<Diagnostic> run_diagnostics(
         d.domain = domain;
         DiagnosticEvidence ev;
         ev.description = std::string(to_string(kind)) + " grew by " +
-                         fmt_bytes(growth) + " over " + std::to_string(n) +
+                         fmt_bytes(recent_growth) + " over " + std::to_string(window) +
                          " samples";
         ev.domain = domain;
         ev.kind = kind;
         ev.value = last;
-        ev.delta = growth;
+        ev.delta = recent_growth;
         d.evidence.push_back(ev);
         d.explanation =
             "The '" + std::string(to_string(kind)) +
-            "' series moved monotonically upward across " + std::to_string(n) +
+            "' series moved monotonically upward across " + std::to_string(window) +
             " samples, a derived-statistic trend. This is not a leak "
             "conclusion and does not imply a cause.";
         out.push_back(std::move(d));
@@ -417,11 +419,14 @@ std::vector<Diagnostic> run_diagnostics(
       }
 
       // Oscillation: values cross a threshold multiple times.
-      if (series.size() >= 4) {
-        const double mid = (series.front().v + series.back().v) / 2.0;
+      // Only the last oscillation_window of the series is looked at.
+      std::size_t begin = 0;
+      while (series.back().t - series[begin].t > cfg.oscillation_window) ++begin;
+      if (n - begin >= 4) {
+        const double mid = (series[begin].v + series.back().v) / 2.0;
         int transitions = 0;
-        bool above = series.front().v > mid;
-        for (std::size_t i = 1; i < n; ++i) {
+        bool above = series[begin].v > mid;
+        for (std::size_t i = begin + 1; i < n; ++i) {
           const bool now_above = series[i].v > mid;
           if (now_above != above) {
             ++transitions;
@@ -450,7 +455,8 @@ std::vector<Diagnostic> run_diagnostics(
 
       // Possible leak pattern: monotonic non-decreasing growth over a long
       // window with no observed release. Labeled heuristic/suspect.
-      if (monotonic_up && growth > 0 && n >= 8) {
+      const double growth = last - series.front().v;
+      if (growth > 0 && n >= 8 && rises_from(0)) {
         Diagnostic d = make_diagnostic(
             DiagnosticCode::kPossibleLeakPattern, DiagnosticSeverity::kWarning,
             DiagnosticKind::kHeuristicInterpretation,
@@ -474,6 +480,38 @@ std::vector<Diagnostic> run_diagnostics(
             "evidence could establish a leak.";
         out.push_back(std::move(d));
       }
+    }
+
+    // Allocation churn: most of what the last churn_window allocation reports
+    // allocated was freed again. Bytes where they are given, else counts.
+    double allocated = 0.0, freed = 0.0;
+    std::size_t reports = 0;
+    for (auto it = span.rbegin(); it != span.rend() && reports < cfg.churn_window; ++it) {
+      const auto* as = it->domain == domain ? std::get_if<AllocationState>(&it->payload) : nullptr;
+      if (!as) continue;
+      const bool bytes = as->allocated && as->freed;
+      if (!bytes && !(as->alloc_count && as->free_count)) continue;
+      allocated += static_cast<double>(bytes ? *as->allocated : *as->alloc_count);
+      freed += static_cast<double>(bytes ? *as->freed : *as->free_count);
+      ++reports;
+    }
+    if (reports >= 4 && allocated > 0.0 && freed / allocated >= cfg.churn_ratio) {
+      Diagnostic d = make_diagnostic(DiagnosticCode::kAllocationChurn, DiagnosticSeverity::kInfo,
+                                     DiagnosticKind::kDerivedStatistic,
+                                     "most of the allocated memory is freed again",
+                                     Confidence{0.6}, "churn_ratio");
+      d.domain = domain;
+      DiagnosticEvidence ev;
+      ev.description = "freed/allocated == " + fmt_ratio(freed / allocated) + " over " +
+                       std::to_string(reports) + " reports";
+      ev.domain = domain;
+      ev.value = freed / allocated;
+      d.evidence.push_back(ev);
+      d.explanation = "Over the last " + std::to_string(reports) + " allocation reports " +
+                      fmt_ratio(freed / allocated) +
+                      " of what was allocated was freed again, at or above the configured "
+                      "churn_ratio. Derived statistic.";
+      out.push_back(std::move(d));
     }
 
     // Persistent pressure / recovery after pressure.
@@ -1119,6 +1157,9 @@ Result<WindowedResult> Observatory::aggregate_timeline(
   WindowedResult out;
   BoundedAggregator agg;
   std::vector<double> samples;
+  Delta delta;
+  double change = 0.0;
+  MonotonicTimestamp first_at, last_at;
   for (const auto& entry : tl_res.value().entries) {
     if (!window.contains(entry.observation.timestamp.monotonic)) {
       continue;
@@ -1127,9 +1168,27 @@ Result<WindowedResult> Observatory::aggregate_timeline(
     if (!v) {
       continue;
     }
+    if (samples.empty()) {
+      first_at = entry.observation.timestamp.monotonic;
+    } else {
+      // A counter that starts again has grown by what it shows now; that is no
+      // negative change.
+      const auto* metric = std::get_if<MetricSample>(&entry.observation.payload);
+      const auto* counter = metric ? std::get_if<CounterSample>(metric) : nullptr;
+      const bool reset = counter && (counter->reset || *v < samples.back());
+      change += reset ? *v : *v - samples.back();
+      delta.reset = delta.reset || reset;
+    }
+    last_at = entry.observation.timestamp.monotonic;
     agg.add(*v);
     samples.push_back(*v);
     ++out.sample_count;
+  }
+  if (samples.size() >= 2) {
+    delta.value = change;
+    out.delta = delta;
+    const Duration over = last_at - first_at;
+    if (over.nanoseconds() > 0) out.rate = Rate{change / over.seconds(), over};
   }
   out.aggregate = agg.to_aggregate();
   out.percentiles = compute_percentiles(samples);
@@ -1178,6 +1237,7 @@ Result<Snapshot> Observatory::snapshot(const SnapshotFilter& filter) const {
         continue;
       }
       snap.domains.push_back(kv.second.second);
+      snap.domains.back().domain = kv.first;  // which a producer may have left out
     }
 
     for (const auto& kv : impl_->sources_) {
@@ -1478,19 +1538,24 @@ ReplayResult replay_trace(Observatory& observatory, const Trace& trace,
   sd.name = "replay";
   sd.kind = "replay";
   auto src_res = observatory.register_source(sd);
-  // If registration fails, fall back to a fixed id; observe() auto-registers
-  // unknown sources, so replay still proceeds deterministically.
-  const SourceId source = src_res.ok() ? src_res.value() : SourceId{1000};
+  // Without a source of its own nothing is replayed: any other id could belong
+  // to a live source, whose history the recording would then become part of.
+  const SourceId source = src_res.ok() ? src_res.value() : SourceId{};
+  const bool paced = !options.accelerated || options.preserve_relative_timing;
 
   ReplayResult result;
   result.trace = trace.id;
-  result.seed = options.accelerated ? "accelerated" : "relative";
+  result.seed = paced ? "relative" : "accelerated";
   std::size_t consumed = 0;
   for (const auto& record : trace.records) {
     if (options.record_limit != 0 && consumed >= options.record_limit) {
       break;
     }
     Observation obs = record.observation;
+    if (paced && consumed != 0) {
+      const Duration gap = obs.timestamp.monotonic - trace.records[consumed - 1].observation.timestamp.monotonic;
+      if (gap.nanoseconds() > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(gap.nanoseconds()));
+    }
     obs.id = ObservationId{};  // let the observatory mint ids for replayed input.
     obs.source = source;
     // What is ingested here is a replay of a recording, not a live measurement.

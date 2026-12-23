@@ -192,6 +192,34 @@ std::vector<std::uint8_t> one_gauge_trace_bytes() {
   return ser.ok() ? ser.value() : std::vector<std::uint8_t>{};
 }
 
+// Where the only occurrence of a value starts in a trace; npos when there is
+// none or more than one.
+template <typename T>
+std::size_t place_of(const std::vector<std::uint8_t>& bytes, T value) {
+  std::size_t found = std::string::npos;
+  for (std::size_t i = 0; i + sizeof(value) <= bytes.size(); ++i) {
+    if (std::memcmp(&bytes[i], &value, sizeof(value)) != 0) continue;
+    if (found != std::string::npos) return std::string::npos;
+    found = i;
+  }
+  return found;
+}
+
+// The writer refuses `from` replaced by `to` itself, so the edit is made in the
+// written bytes. Reports whether reading them fails with `expected`.
+template <typename T>
+bool binary_rejects_edit(const Trace& t, T from, T to, ErrorCode expected) {
+  auto ser = serialize_trace_binary(t);
+  if (!ser.ok()) return false;
+  std::vector<std::uint8_t> bytes = ser.value();
+  const std::size_t at = place_of(bytes, from);
+  if (at == std::string::npos) return false;
+  std::memcpy(&bytes[at], &to, sizeof(to));
+  reseal(bytes);
+  auto de = deserialize_trace_binary(bytes.data(), bytes.size());
+  return !de.ok() && de.error().code() == expected;
+}
+
 // Serializes a trace and reports whether reading it back fails with `expected`.
 bool binary_rejects(const Trace& t, ErrorCode expected) {
   auto ser = serialize_trace_binary(t);
@@ -220,16 +248,12 @@ TEST(trace_binary_rejects_wrong_byte_order_flag) {
 }
 
 TEST(trace_binary_rejects_non_finite_present_value) {
-  std::vector<std::uint8_t> bytes = one_gauge_trace_bytes();
-  REQUIRE(bytes.size() > 32);
-  // The record ends: value-present flag (1), value (8), annotation count (4);
-  // the checksum (4) follows.
-  const std::size_t value_at = bytes.size() - 4 - 4 - 8;
-  REQUIRE(bytes[value_at - 1] == 1);
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  std::memcpy(&bytes[value_at], &nan, sizeof(nan));
-  reseal(bytes);
-  CHECK(!deserialize_trace_binary(bytes.data(), bytes.size()).ok());
+  Trace t = make_trace(1);
+  GaugeSample g;
+  g.kind = MemoryKind::kLive;
+  g.value = 123.25;
+  t.records[0].observation.payload = g;
+  CHECK(binary_rejects_edit(t, 123.25, std::numeric_limits<double>::quiet_NaN(), ErrorCode::kMalformedInput));
 }
 
 TEST(trace_binary_rejects_invalid_enums_and_timestamps) {
@@ -267,15 +291,14 @@ TEST(trace_binary_rejects_invalid_enums_and_timestamps) {
   }
   {
     Trace t = make_trace(1);
-    t.records[0].observation.timestamp.monotonic = MonotonicTimestamp{-5};
-    CHECK(binary_rejects(t, ErrorCode::kInvalidTimestamp));
+    CHECK(binary_rejects_edit(t, std::int64_t{1000000000}, std::int64_t{-5}, ErrorCode::kInvalidTimestamp));
   }
   {
     Trace t = make_trace(1);
     TransferState ts;
-    ts.duration = Duration{-1};
+    ts.duration = Duration{987654321};
     t.records[0].observation.payload = ts;
-    CHECK(binary_rejects(t, ErrorCode::kInvalidTimestamp));
+    CHECK(binary_rejects_edit(t, std::int64_t{987654321}, std::int64_t{-1}, ErrorCode::kInvalidTimestamp));
   }
 }
 

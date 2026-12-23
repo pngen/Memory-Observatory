@@ -85,6 +85,9 @@ struct Sampler::Impl {
     std::shared_ptr<Provider> provider;
     SourceId source;
     DomainId domain;
+    // One collection at a time: a provider need not be thread-safe because
+    // passes overlap. Recursive, for a provider that asks for a pass itself.
+    std::shared_ptr<std::recursive_mutex> gate = std::make_shared<std::recursive_mutex>();
   };
 
   explicit Impl(Observatory& o, const Config& c) : observatory(o), config(c) {}
@@ -97,6 +100,7 @@ struct Sampler::Impl {
   std::vector<Entry> providers_;
   std::unordered_set<SourceId, IdHash<SourceTag>> failed_sources_;
 
+  std::mutex lifecycle_;  // start() and stop() called by several threads
   std::atomic<bool> stopping_{false};
   std::atomic<bool> running_{false};
   std::thread worker_;
@@ -126,8 +130,10 @@ struct Sampler::Impl {
       if (stop) {
         break;
       }
-      if (owner) {
-        (void)owner->collect_once();
+      try {
+        if (owner) (void)owner->collect_once();
+      } catch (...) {
+        // The next pass tries again; an exception here would end the process.
       }
     }
     worker_id_.store(std::thread::id{});
@@ -164,6 +170,7 @@ Result<std::pair<SourceId, DomainId>> Sampler::add_provider(
   ds.kind = provider->primary_domain();
   auto dom = impl_->observatory.register_domain(ds);
   if (!dom.ok()) {
+    (void)impl_->observatory.remove_source(src.value());
     return Result<std::pair<SourceId, DomainId>>{dom.error()};
   }
   std::lock_guard<std::mutex> lock(impl_->mutex_);
@@ -193,6 +200,7 @@ Error Sampler::collect_once() {
     // unwind through the sampler, where on the worker it would end the process.
     Provider::CollectResult cr;
     try {
+      std::lock_guard<std::recursive_mutex> gate(*entry.gate);
       if (entry.provider->available()) {
         cr = entry.provider->collect();
       }
@@ -207,8 +215,7 @@ Error Sampler::collect_once() {
     if (!cr.ok || !cr.error.ok()) {
       if (!was_failed) {
         std::lock_guard<std::mutex> lock(impl_->mutex_);
-        impl_->failed_sources_.insert(entry.source);
-        ++impl_->failures_;
+        if (impl_->failed_sources_.insert(entry.source).second) ++impl_->failures_;
       }
       Observation ev = event_observation(
           entry.source, entry.domain, EventType::kProviderUnavailable,
@@ -222,8 +229,7 @@ Error Sampler::collect_once() {
     if (was_failed) {
       {
         std::lock_guard<std::mutex> lock(impl_->mutex_);
-        impl_->failed_sources_.erase(entry.source);
-        ++impl_->recoveries_;
+        if (impl_->failed_sources_.erase(entry.source) != 0) ++impl_->recoveries_;
       }
       Observation ev = event_observation(
           entry.source, entry.domain, EventType::kProviderRecovered,
@@ -255,6 +261,10 @@ Error Sampler::start() {
     return make_error(ErrorCode::kInvalidArgument,
                       "sampling period must be positive");
   }
+  std::lock_guard<std::mutex> lifecycle(impl_->lifecycle_);
+  if (impl_->running_.load()) {
+    return make_error(ErrorCode::kInvalidState, "sampler already running");
+  }
   if (impl_->worker_.joinable()) {
     impl_->worker_.join();  // a worker that stopped itself has left its loop
   }
@@ -270,6 +280,10 @@ Error Sampler::start() {
 }
 
 Error Sampler::stop() {
+  const bool on_worker = impl_->worker_id_.load() == std::this_thread::get_id();
+  // Two threads that stop at once must not both join the worker.
+  std::unique_lock<std::mutex> lifecycle(impl_->lifecycle_, std::defer_lock);
+  if (!on_worker) lifecycle.lock();
   {
     // Set under the lock the worker waits on, so the worker cannot test the
     // flag, miss this notification and then sleep out a whole period.
@@ -277,7 +291,7 @@ Error Sampler::stop() {
     impl_->stopping_.store(true);
   }
   impl_->cv_.notify_all();
-  if (impl_->worker_id_.load() == std::this_thread::get_id()) {
+  if (on_worker) {
     // Called from inside the worker, which cannot join itself. It leaves its
     // loop after the current pass and is joined by the next stop(), by start()
     // or by the destructor.

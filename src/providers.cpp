@@ -27,9 +27,7 @@ namespace {
 class SyntheticProvider final : public Provider {
  public:
   SyntheticProvider(std::string name, std::uint64_t seed, DomainKind kind)
-      : name_(std::move(name)), kind_(kind) {
-    (void)seed;
-  }
+      : name_(std::move(name)), kind_(kind), phase_(static_cast<double>(seed % 1009) * 0.37) {}
   std::string name() const override { return name_; }
   std::string kind() const override { return "synthetic"; }
   std::string provider_version() const override { return "1.0.0"; }
@@ -38,7 +36,7 @@ class SyntheticProvider final : public Provider {
   CollectResult collect() override {
     ++tick_;
     const double base = 16.0 * 1024.0 * 1024.0 * 1024.0;  // 16 GiB physical
-    const double alloc = base * (0.40 + 0.10 * std::sin(static_cast<double>(tick_) * 0.1) +
+    const double alloc = base * (0.40 + 0.10 * std::sin(static_cast<double>(tick_) * 0.1 + phase_) +
                                  0.03 * static_cast<double>(tick_ % 20) / 20.0);
     const double avail = base - alloc;
     CollectResult r;
@@ -66,6 +64,7 @@ class SyntheticProvider final : public Provider {
  private:
   std::string name_;
   DomainKind kind_;
+  double phase_;  // the seed selects where the series starts
   std::uint64_t tick_ = 0;
 };
 
@@ -187,12 +186,19 @@ class PushProvider final : public Provider {
   CollectResult collect() override {
     CollectResult r;
     r.ok = true;
+    std::lock_guard<std::mutex> lock(mutex_);
+    r.samples.swap(pending_);
     return r;
   }
-  void push(Sample s) { pending_.push_back(std::move(s)); }
-  std::vector<Sample> drain() { return std::move(pending_); }
+  bool push(Sample s) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pending_.size() >= kMaxPushedSamples) return false;
+    pending_.push_back(std::move(s));
+    return true;
+  }
  private:
   std::string name_;
+  std::mutex mutex_;
   std::vector<Sample> pending_;
 };
 
@@ -201,7 +207,6 @@ class PushProvider final : public Provider {
 std::unique_ptr<Provider> make_synthetic_provider(const std::string& name,
                                                   std::uint64_t seed,
                                                   DomainKind domain_kind) {
-  (void)seed;
   return std::make_unique<SyntheticProvider>(name, seed, domain_kind);
 }
 std::unique_ptr<Provider> make_host_memory_provider() {
@@ -227,6 +232,10 @@ std::unique_ptr<Provider> make_system_commit_provider() {
 }
 std::unique_ptr<Provider> make_push_provider(const std::string& name) {
   return std::make_unique<PushProvider>(name);
+}
+bool push_sample(Provider& provider, Provider::Sample sample) {
+  auto* push = dynamic_cast<PushProvider*>(&provider);
+  return push != nullptr && push->push(std::move(sample));
 }
 
 // ============================================================================
@@ -453,7 +462,6 @@ std::string query_cuda(std::size_t& free_b, std::size_t& total_b, int& device_or
 }
 
 }  // namespace
-#endif
 
 class CudaProvider final : public Provider {
  public:
@@ -505,6 +513,7 @@ class CudaProvider final : public Provider {
     return r;
   }
 };
+#endif  // _WIN32
 
 std::unique_ptr<Provider> make_cuda_provider() {
 #if defined(_WIN32)

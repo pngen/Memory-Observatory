@@ -12,6 +12,7 @@
 #ifndef MEMORY_OBSERVATORY_PROVIDER_HPP
 #define MEMORY_OBSERVATORY_PROVIDER_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -63,6 +64,12 @@ std::unique_ptr<Provider> make_process_memory_provider();
 std::unique_ptr<Provider> make_system_commit_provider();
 std::unique_ptr<Provider> make_cuda_provider();
 std::unique_ptr<Provider> make_push_provider(const std::string& name);
+
+// Hands a sample to a provider made by make_push_provider(); the next collection
+// returns it. False, and the sample is not taken, when the provider is of another
+// kind or already holds kMaxPushedSamples.
+inline constexpr std::size_t kMaxPushedSamples = 65536;
+bool push_sample(Provider& provider, Provider::Sample sample);
 
 }  // namespace memory_observatory
 

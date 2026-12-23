@@ -47,6 +47,8 @@ if(WIN32)
     target_link_libraries(memory_observatory PRIVATE psapi)
 endif()
 
+target_compile_features(memory_observatory PUBLIC cxx_std_20)
+
 target_include_directories(memory_observatory
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

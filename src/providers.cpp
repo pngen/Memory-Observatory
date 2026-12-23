@@ -123,7 +123,8 @@ class SystemCommitProvider final : public Provider {
     committed.domain_kind = DomainKind::kSystemCommit;
     committed.kind = MemoryKind::kCommitted;
     committed.scale = Scale::kBytes;
-    committed.counter_value = static_cast<std::uint64_t>(m.ullTotalPageFile - m.ullAvailPageFile);
+    // A gauge: a counter only grows, and a fall of it is read as a reset.
+    committed.gauge_value = static_cast<double>(m.ullTotalPageFile - m.ullAvailPageFile);
     r.samples.push_back(std::move(committed));
     Sample commit_limit;
     commit_limit.domain_kind = DomainKind::kSystemCommit;
@@ -162,7 +163,7 @@ class ProcessMemoryProvider final : public Provider {
     commit.domain_kind = DomainKind::kProcessCommit;
     commit.kind = MemoryKind::kCommitted;
     commit.scale = Scale::kBytes;
-    commit.counter_value = static_cast<std::uint64_t>(pmc.PagefileUsage);
+    commit.gauge_value = static_cast<double>(pmc.PagefileUsage);  // it falls as well
     r.samples.push_back(std::move(commit));
     Sample private_bytes;
     private_bytes.domain_kind = DomainKind::kProcessCommit;

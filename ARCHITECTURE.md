@@ -31,4 +31,4 @@ The `Sampler` runs a single worker thread on a condition-variable period. It nev
 
 ## Lock ordering
 
-The Observatory has two independent locks: `mutex_` (history/registry/counters) and `sub_mutex_` (subscribers). Subscribers are never invoked while holding `mutex_`; the subscriber lock is held only to copy the callback list. The sampler lock protects the provider list and is never held while calling `observatory.observe()` (which locks `mutex_`), avoiding lock-order inversion.
+The Observatory has two independent locks: `mutex_` (history/registry/counters) and `sub_mutex_` (subscribers). Subscribers are never invoked while holding `mutex_`; the subscriber lock is held only to copy the callback list and to check, before each call, that its callback is still subscribed. The sampler lock protects the provider list and is never held while calling `observatory.observe()` (which locks `mutex_`), avoiding lock-order inversion.

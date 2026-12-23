@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <locale>
 #include <map>
 #include <set>
 #include <sstream>
@@ -59,7 +60,8 @@ Side build_side(const Trace& trace) {
   // evicted and left out of the comparison.
   ObservatoryConfig cfg;
   cfg.history_capacity = std::max<std::size_t>(trace.records.size(), 1);
-  cfg.dedup_capacity = std::max(cfg.dedup_capacity, cfg.history_capacity);
+  // Every record counts: an id minted at recording may equal a supplied one.
+  cfg.deduplicate_ids = false;
   Observatory obs(cfg);
   for (const auto& rec : trace.records) {
     Observation o = rec.observation;
@@ -111,9 +113,11 @@ std::map<MemoryKind, std::pair<BoundedAggregator, std::vector<double>>> summariz
   return out;
 }
 
+// JSON and CSV are written the same way whatever the locale of the program is.
 std::string jnum(double v) {
   if (!std::isfinite(v)) return "null";
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os.setf(std::ios::fixed);
   os.precision(3);
   os << v;
@@ -308,6 +312,7 @@ std::string render_compare_text(const ComparisonReport& r) {
 
 std::string render_compare_json(const ComparisonReport& r) {
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os << "{";
   os << "\"identical\":" << (r.identical_inputs ? "true" : "false") << ",";
   // Each left/right pair is an array: a JSON object cannot hold bare values.
@@ -341,6 +346,7 @@ std::string render_compare_json(const ComparisonReport& r) {
 
 std::string render_compare_csv(const ComparisonReport& r) {
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os << "category,kind,left,right,delta\n";
   os << "observations,measured," << r.left_observations << "," << r.right_observations << ","
      << static_cast<long long>(r.right_observations) - static_cast<long long>(r.left_observations) << "\n";

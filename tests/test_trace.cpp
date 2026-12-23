@@ -247,6 +247,17 @@ TEST(trace_binary_rejects_wrong_byte_order_flag) {
   CHECK(!deserialize_trace_binary(bytes.data(), bytes.size()).ok());
 }
 
+TEST(regression_a_trace_without_object_ids_is_still_read) {
+  std::vector<std::uint8_t> bytes = one_gauge_trace_bytes();
+  REQUIRE(bytes.size() > 16);
+  bytes[12] = 1;  // the header flags as they were before object ids
+  reseal(bytes);
+  CHECK(deserialize_trace_binary(bytes.data(), bytes.size()).ok());
+  bytes[12] = 4;  // flags this version does not know
+  reseal(bytes);
+  CHECK(!deserialize_trace_binary(bytes.data(), bytes.size()).ok());
+}
+
 TEST(trace_binary_rejects_non_finite_present_value) {
   Trace t = make_trace(1);
   GaugeSample g;

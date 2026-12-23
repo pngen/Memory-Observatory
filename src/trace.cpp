@@ -3,6 +3,7 @@
 
 #include "memory_observatory/trace.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,20 @@ constexpr std::size_t kHeaderSize = 24;
 // confidence and freshness and the annotations of its event. Traces written
 // before the flag existed have a zero here.
 constexpr std::uint32_t kFlagFullRecords = 1;
+// Header flag, only set together with the one above: an object state is
+// followed by the id of its object.
+constexpr std::uint32_t kFlagObjectIds = 2;
+
+// The limits a reader applies: a caller may tighten them but never loosen them.
+TraceLimits tightened(const TraceLimits& asked) {
+  TraceLimits limits;
+  limits.max_records = std::min(limits.max_records, asked.max_records);
+  limits.max_annotation_count = std::min(limits.max_annotation_count, asked.max_annotation_count);
+  limits.max_annotation_bytes = std::min(limits.max_annotation_bytes, asked.max_annotation_bytes);
+  limits.max_string_bytes = std::min(limits.max_string_bytes, asked.max_string_bytes);
+  limits.max_payload_bytes = std::min(limits.max_payload_bytes, asked.max_payload_bytes);
+  return limits;
+}
 
 // Whether a decoded integer is one of an enum's values. Every enum a trace
 // carries counts up from zero, so its last enumerator bounds the range.
@@ -223,9 +238,10 @@ void write_rest(BinaryWriter& w, const Observation& o) {
   write_pairs(w, p.annotations);
   const auto* e = std::get_if<Event>(&o.payload);
   write_pairs(w, e ? e->annotations : std::vector<Annotation>{});
+  if (const auto* s = std::get_if<ObjectState>(&o.payload)) w.u64(s->object.value());
 }
 
-bool read_rest(BinaryReader& r, Observation& o, const TraceLimits& limits) {
+bool read_rest(BinaryReader& r, Observation& o, const TraceLimits& limits, bool object_ids) {
   Provenance& p = o.provenance;
   std::optional<double> confidence;
   std::uint64_t source = 0;
@@ -245,6 +261,11 @@ bool read_rest(BinaryReader& r, Observation& o, const TraceLimits& limits) {
   std::vector<Annotation> of_event;
   if (!read_pairs(r, p.annotations, limits) || !read_pairs(r, of_event, limits)) return false;
   if (auto* e = std::get_if<Event>(&o.payload)) e->annotations = std::move(of_event);
+  if (auto* s = std::get_if<ObjectState>(&o.payload); s && object_ids) {
+    std::uint64_t object = 0;
+    if (!r.u64(object)) return false;
+    s->object = ObjectId{object};
+  }
   return true;
 }
 
@@ -260,7 +281,7 @@ Result<std::vector<std::uint8_t>> serialize_trace_binary(const Trace& trace) {
   w.u32(kTraceMagic);
   w.u32(kTraceFormatVersion);
   w.u32(1);          // little-endian
-  w.u32(kFlagFullRecords);
+  w.u32(kFlagFullRecords | kFlagObjectIds);
   w.u64(static_cast<std::uint64_t>(trace.records.size()));
   w.u64(trace.session == SessionId{} ? 0 : trace.session.value());
   w.u64(trace.id == TraceId{} ? 0 : trace.id.value());
@@ -356,7 +377,8 @@ Result<std::vector<std::uint8_t>> serialize_trace_binary(const Trace& trace) {
 }
 
 Result<Trace> deserialize_trace_binary(const std::uint8_t* data, std::size_t size,
-                                       const TraceLimits& limits) {
+                                       const TraceLimits& asked) {
+  const TraceLimits limits = tightened(asked);
   if (data == nullptr || size < kHeaderSize) {
     return fail<Trace>(ErrorCode::kMalformedInput, "trace too small");
   }
@@ -394,7 +416,7 @@ Result<Trace> deserialize_trace_binary(const std::uint8_t* data, std::size_t siz
   if (version != kTraceFormatVersion) return fail<Trace>(ErrorCode::kUnsupportedVersion, "unsupported version");
   // Every field is decoded little-endian, so that is the only flag accepted.
   if (endian != 1) return fail<Trace>(ErrorCode::kIncompatibleVersion, "unsupported byte order");
-  if (reserved > kFlagFullRecords) return fail<Trace>(ErrorCode::kIncompatibleVersion, "unknown header flags");
+  if (reserved != 0 && reserved != kFlagFullRecords && reserved != (kFlagFullRecords | kFlagObjectIds)) return fail<Trace>(ErrorCode::kIncompatibleVersion, "unknown header flags");
   std::uint64_t count = 0;
   if (!r.u64(count) || count > limits.max_records) {
     return fail<Trace>(ErrorCode::kBoundExceeded, "record count bound");
@@ -500,7 +522,7 @@ Result<Trace> deserialize_trace_binary(const std::uint8_t* data, std::size_t siz
       if (!r.blob(a.key, limits.max_annotation_bytes) || !r.blob(a.value, limits.max_annotation_bytes)) return fail<Trace>(ErrorCode::kMalformedInput, "bad obs annotation");
       o.annotations.push_back(std::move(a));
     }
-    if (reserved == kFlagFullRecords && !read_rest(r, o, limits)) return fail<Trace>(ErrorCode::kMalformedInput, "bad record details");
+    if (reserved != 0 && !read_rest(r, o, limits, (reserved & kFlagObjectIds) != 0)) return fail<Trace>(ErrorCode::kMalformedInput, "bad record details");
     trace.records.push_back(std::move(rec));
   }
   if (!r.empty()) {
@@ -956,6 +978,7 @@ JsonNode build_payload(const Observation& o) {
     node.obj.emplace_back("level", ps->level ? j_num(*ps->level) : j_null());
     node.obj.emplace_back("available", ps->available ? j_uint(*ps->available) : j_null());
   } else if (const auto* os = std::get_if<ObjectState>(&o.payload)) {
+    if (os->object.valid()) node.obj.emplace_back("object", j_uint(os->object.value()));
     node.obj.emplace_back("kind", j_str(to_string(os->kind)));
     addnum("size", os->size); addnum("resident", os->resident);
   } else if (const auto* rs = std::get_if<ResidencyState>(&o.payload)) {
@@ -1342,7 +1365,9 @@ ErrorCode read_payload(const JsonNode& p, const TraceLimits& limits,
   const auto num = [&](const char* key, std::optional<std::uint64_t>& v) { return read_optional_u64(p, key, v); };
   if (type == "object_state") {
     ObjectState s;
-    code = first_of({read_enum(p, "kind", MemoryKind::kOther, s.kind), num("size", s.size), num("resident", s.resident)});
+    std::uint64_t object = 0;
+    code = first_of({read_u64(p, "object", object), read_enum(p, "kind", MemoryKind::kOther, s.kind), num("size", s.size), num("resident", s.resident)});
+    s.object = ObjectId{object};
     out = s;
     return code;
   }
@@ -1461,7 +1486,8 @@ Result<std::string> serialize_trace_json(const Trace& trace) {
   return ok(os.str());
 }
 
-Result<Trace> deserialize_trace_json(std::string_view text, const TraceLimits& limits) {
+Result<Trace> deserialize_trace_json(std::string_view text, const TraceLimits& asked) {
+  const TraceLimits limits = tightened(asked);
   JsonParser parser(text);
   auto root_res = parser.parse();
   if (!root_res.ok()) {

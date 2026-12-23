@@ -66,7 +66,7 @@ TEST(process_memory_provider_reports_process_state) {
   REQUIRE(r.ok);
   bool saw_commit = false;
   for (const auto& s : r.samples) {
-    if (s.kind == MemoryKind::kCommitted && s.counter_value) saw_commit = true;
+    if (s.kind == MemoryKind::kCommitted && s.gauge_value) saw_commit = true;
   }
   CHECK(saw_commit);
 }
@@ -78,7 +78,7 @@ TEST(system_commit_provider_reports_commit) {
   REQUIRE(r.ok);
   bool saw_committed = false;
   for (const auto& s : r.samples) {
-    if (s.kind == MemoryKind::kCommitted && s.counter_value) saw_committed = true;
+    if (s.kind == MemoryKind::kCommitted && s.gauge_value) saw_committed = true;
   }
   CHECK(saw_committed);
 }

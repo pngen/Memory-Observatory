@@ -15,6 +15,17 @@ namespace memory_observatory {
 
 namespace {
 
+Provenance provenance_of(const Provider& provider, SourceId src) {
+  Provenance p;
+  p.source = src;
+  p.source_name = provider.name();
+  p.provider_version = provider.provider_version();
+  p.synthetic = provider.kind() == "synthetic";
+  p.mechanism = p.synthetic ? ObservationMechanism::kSynthetic
+                            : ObservationMechanism::kLive;
+  return p;
+}
+
 // Build an Observation from a provider Sample, attaching identity + provenance.
 Observation sample_to_observation(const Provider::Sample& sample, SourceId src,
                                   DomainId dom, DomainKind dkink,
@@ -26,12 +37,7 @@ Observation sample_to_observation(const Provider::Sample& sample, SourceId src,
   o.domain_kind = dkink;
   o.timestamp.monotonic = now;
   o.timestamp.sequence = seq;
-  o.provenance.source = src;
-  o.provenance.source_name = provider.name();
-  o.provenance.provider_version = provider.provider_version();
-  o.provenance.mechanism = (provider.kind() == "synthetic")
-                               ? ObservationMechanism::kSynthetic
-                               : ObservationMechanism::kLive;
+  o.provenance = provenance_of(provider, src);
   o.provenance.confidence = Confidence{0.9};
   // Carry provider provenance (e.g. CUDA device identity) onto the observation.
   o.annotations = sample.annotations;
@@ -61,7 +67,8 @@ Observation sample_to_observation(const Provider::Sample& sample, SourceId src,
   return o;
 }
 
-Observation event_observation(SourceId src, DomainId dom, EventType type,
+Observation event_observation(const Provider& provider, SourceId src,
+                              DomainId dom, EventType type,
                               EventSeverity sev, std::string message,
                               SequenceNo seq, MonotonicTimestamp now) {
   Observation o;
@@ -69,6 +76,7 @@ Observation event_observation(SourceId src, DomainId dom, EventType type,
   o.domain = dom;
   o.timestamp.monotonic = now;
   o.timestamp.sequence = seq;
+  o.provenance = provenance_of(provider, src);
   Event e;
   e.type = type;
   e.severity = sev;
@@ -115,8 +123,6 @@ struct Sampler::Impl {
   std::uint64_t samples_taken_ = 0;
   std::uint64_t failures_ = 0;
   std::uint64_t recoveries_ = 0;
-
-  SequenceNo take_sequence() noexcept { return SequenceNo{next_seq_.fetch_add(1)}; }
 
   void thread_loop() {
     worker_id_.store(std::this_thread::get_id());
@@ -188,7 +194,6 @@ Error Sampler::collect_once() {
     std::lock_guard<std::mutex> lock(impl_->mutex_);
     snapshot = impl_->providers_;
   }
-  const MonotonicTimestamp now = MonotonicTimestamp::now();
   // Only the worker's own pass is cut short by a stop. A pass a caller asked
   // for runs to the end, whether or not the sampler was started and stopped.
   const bool worker_pass = impl_->worker_id_.load() == std::this_thread::get_id();
@@ -199,13 +204,22 @@ Error Sampler::collect_once() {
     // Provider code is foreign. A throw is a failed collection: it must not
     // unwind through the sampler, where on the worker it would end the process.
     Provider::CollectResult cr;
-    try {
+    MonotonicTimestamp now;
+    std::int64_t seq = 0;
+    {
       std::lock_guard<std::recursive_mutex> gate(*entry.gate);
-      if (entry.provider->available()) {
-        cr = entry.provider->collect();
+      try {
+        if (entry.provider->available()) {
+          cr = entry.provider->collect();
+        }
+      } catch (...) {
+        cr = Provider::CollectResult{};
       }
-    } catch (...) {
-      cr = Provider::CollectResult{};
+      // Taken before the next pass can collect: where passes overlap, the
+      // samples of a provider keep the order in which it gave them. One number
+      // more than there are samples, for the event below.
+      now = MonotonicTimestamp::now();
+      seq = impl_->next_seq_.fetch_add(static_cast<std::int64_t>(cr.samples.size()) + 1);
     }
     bool was_failed = false;
     {
@@ -218,10 +232,10 @@ Error Sampler::collect_once() {
         if (impl_->failed_sources_.insert(entry.source).second) ++impl_->failures_;
       }
       Observation ev = event_observation(
-          entry.source, entry.domain, EventType::kProviderUnavailable,
+          *entry.provider, entry.source, entry.domain, EventType::kProviderUnavailable,
           EventSeverity::kWarning,
           "provider '" + entry.provider->name() + "' unavailable or failed",
-          impl_->take_sequence(), now);
+          SequenceNo{seq++}, now);
       (void)impl_->observatory.observe(std::move(ev));
       continue;
     }
@@ -232,16 +246,19 @@ Error Sampler::collect_once() {
         if (impl_->failed_sources_.erase(entry.source) != 0) ++impl_->recoveries_;
       }
       Observation ev = event_observation(
-          entry.source, entry.domain, EventType::kProviderRecovered,
+          *entry.provider, entry.source, entry.domain, EventType::kProviderRecovered,
           EventSeverity::kInfo,
           "provider '" + entry.provider->name() + "' recovered",
-          impl_->take_sequence(), now);
+          SequenceNo{seq++}, now);
       (void)impl_->observatory.observe(std::move(ev));
     }
     for (const auto& sample : cr.samples) {
-      Observation o = sample_to_observation(sample, entry.source, entry.domain,
-                                            entry.provider->primary_domain(),
-                                            *entry.provider, impl_->take_sequence(),
+      // A sample that names the kind of its domain keeps it.
+      const DomainKind kind = sample.domain_kind != DomainKind::kUnknown
+                                  ? sample.domain_kind
+                                  : entry.provider->primary_domain();
+      Observation o = sample_to_observation(sample, entry.source, entry.domain, kind,
+                                            *entry.provider, SequenceNo{seq++},
                                             now);
       (void)impl_->observatory.observe(std::move(o));
       std::lock_guard<std::mutex> lock(impl_->mutex_);

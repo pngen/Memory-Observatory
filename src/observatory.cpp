@@ -134,6 +134,20 @@ Diagnostic make_diagnostic(DiagnosticCode code, DiagnosticSeverity sev,
   return d;
 }
 
+// Evidence that names the observation a rule has read.
+DiagnosticEvidence evidence_of(const Observation& obs, std::string description,
+                               std::optional<double> value = std::nullopt) {
+  DiagnosticEvidence ev;
+  ev.description = std::move(description);
+  ev.observation = obs.id;
+  ev.domain = obs.domain;
+  ev.source = obs.source;
+  ev.timestamp = obs.timestamp.monotonic;
+  ev.kind = metric_kind(obs);
+  ev.value = value;
+  return ev;
+}
+
 // When each source was last heard from, on this process's own steady clock. An
 // observation's timestamp belongs to its producer: a replayed trace or a
 // producer on another machine is in a different clock domain, so whether a
@@ -203,6 +217,24 @@ std::vector<Diagnostic> run_diagnostics(
       out.push_back(std::move(d));
       continue;
     }
+    if (si.health == SourceHealth::kFailed) {
+      // It is still heard from, but only to say that there is nothing to report.
+      Diagnostic d = make_diagnostic(DiagnosticCode::kMissingProvider,
+                                     DiagnosticSeverity::kWarning,
+                                     DiagnosticKind::kMeasuredFact,
+                                     "source is failing", Confidence{0.9},
+                                     "failed_source");
+      d.source = si.id;
+      DiagnosticEvidence ev;
+      ev.description = "source health is failed";
+      ev.source = si.id;
+      ev.timestamp = si.last_observation;
+      d.evidence.push_back(ev);
+      d.explanation = "Source '" + si.name + "' is registered but its provider is "
+                      "unavailable or failing, so what it last measured is no "
+                      "longer current.";
+      out.push_back(std::move(d));
+    }
     const std::optional<Duration> silence = silence_of(si, arrivals, now);
     if (silence && *silence > cfg.stale_after) {
       const Duration age = *silence;
@@ -267,6 +299,11 @@ std::vector<Diagnostic> run_diagnostics(
                                      "source generation has rolled over",
                                      Confidence{0.9}, "generation_rollover");
       d.source = si.id;
+      DiagnosticEvidence ev;
+      ev.description = "generation_rollovers == " + std::to_string(si.generation_rollovers);
+      ev.source = si.id;
+      ev.timestamp = si.last_generation_change;
+      d.evidence.push_back(ev);
       d.explanation =
           "Source '" + si.name + "' advanced its generation " +
           std::to_string(si.generation_rollovers) +
@@ -292,10 +329,12 @@ std::vector<Diagnostic> run_diagnostics(
     // observations in order (the span is bounded and time-ordered) and taking
     // the last DomainState seen for this domain.
     const DomainState* ds_latest = nullptr;
+    const Observation* ds_observation = nullptr;
     for (const auto& obs : span) {
       if (obs.domain == domain) {
         if (const auto* ds = std::get_if<DomainState>(&obs.payload)) {
           ds_latest = ds;
+          ds_observation = &obs;
         }
       }
     }
@@ -308,6 +347,7 @@ std::vector<Diagnostic> run_diagnostics(
                                        "domain capacity accounting is impossible",
                                        Confidence{0.95}, "accounting_invariants");
         d.domain = domain;
+        d.evidence.push_back(evidence_of(*ds_observation, "governed or available exceeds physical"));
         d.explanation =
             "Reported capacity fields for this domain violate the conservative "
             "accounting invariants (e.g. governed > physical). The observation "
@@ -516,46 +556,56 @@ std::vector<Diagnostic> run_diagnostics(
 
     // Persistent pressure / recovery after pressure.
     std::vector<double> pressure_levels;
+    std::vector<const Observation*> pressure_observations;
     for (const auto& obs : span) {
       if (obs.domain == domain) {
         if (const auto* ps = std::get_if<PressureState>(&obs.payload)) {
-          if (ps->level) {
+          if (ps->level && std::isfinite(*ps->level)) {
             pressure_levels.push_back(*ps->level);
+            pressure_observations.push_back(&obs);
           }
         }
       }
     }
     if (!pressure_levels.empty()) {
       const double threshold = 0.7;
-      bool all_persistent = true;
-      bool any_recovered = false;
+      // Pressure persists when it has not been relieved up to the last sample,
+      // whatever it was before it rose.
+      std::size_t elevated = 0;
+      const Observation* recovered = nullptr;
       for (std::size_t i = 0; i < pressure_levels.size(); ++i) {
         if (pressure_levels[i] < threshold) {
-          all_persistent = false;
-          if (i > 0 && pressure_levels[i - 1] >= threshold) {
-            any_recovered = true;
+          if (elevated > 0) {
+            recovered = pressure_observations[i];
           }
+          elevated = 0;
+        } else {
+          ++elevated;
         }
       }
-      if (all_persistent && pressure_levels.size() >= 5) {
+      if (elevated >= 5) {
         Diagnostic d = make_diagnostic(DiagnosticCode::kPersistentPressure,
                                        DiagnosticSeverity::kCritical,
                                        DiagnosticKind::kDerivedStatistic,
                                        "persistent memory pressure",
                                        Confidence{0.8}, "persistent_pressure");
         d.domain = domain;
+        d.evidence.push_back(evidence_of(*pressure_observations.back(),
+                                         "latest pressure level", pressure_levels.back()));
         d.explanation =
             "Pressure stayed above the threshold across " +
-            std::to_string(pressure_levels.size()) + " samples. Derived statistic.";
+            std::to_string(elevated) + " samples. Derived statistic.";
         out.push_back(std::move(d));
       }
-      if (any_recovered) {
+      if (recovered) {
         Diagnostic d = make_diagnostic(DiagnosticCode::kRecoveryAfterPressure,
                                        DiagnosticSeverity::kInfo,
                                        DiagnosticKind::kMeasuredFact,
                                        "pressure recovered after an elevated period",
                                        Confidence{0.7}, "recovery_after_pressure");
         d.domain = domain;
+        d.evidence.push_back(evidence_of(*recovered, "pressure level below the threshold again",
+                                         std::get<PressureState>(recovered->payload).level));
         d.explanation =
             "Pressure crossed back below the threshold after an elevated period. "
             "This is a measured transition, not a cause.";
@@ -578,7 +628,7 @@ std::vector<Diagnostic> run_diagnostics(
       last_by_domain_source[{obs.domain, obs.source}] = *v;
     }
   }
-  std::map<std::pair<DomainId, SourceId>, double> committed_by_source;
+  std::map<std::pair<DomainId, SourceId>, std::pair<const Observation*, double>> committed_by_source;
   for (const auto& obs : span) {
     if (!is_metric(obs) || metric_kind(obs) != MemoryKind::kCommitted) {
       continue;
@@ -587,11 +637,11 @@ std::vector<Diagnostic> run_diagnostics(
     if (!v) {
       continue;
     }
-    committed_by_source[{obs.domain, obs.source}] = *v;
+    committed_by_source[{obs.domain, obs.source}] = {&obs, *v};
   }
-  std::map<DomainId, std::vector<std::pair<SourceId, double>>> per_domain;
+  std::map<DomainId, std::vector<std::pair<const Observation*, double>>> per_domain;
   for (const auto& kv : committed_by_source) {
-    per_domain[kv.first.first].push_back({kv.first.second, kv.second});
+    per_domain[kv.first.first].push_back(kv.second);
   }
   for (const auto& kv : per_domain) {
     if (kv.second.size() < 2) {
@@ -610,6 +660,9 @@ std::vector<Diagnostic> run_diagnostics(
           "sources report divergent committed values for a shared domain",
           Confidence{0.6}, "source_divergence");
       d.domain = kv.first;
+      for (const auto& p : kv.second) {
+        d.evidence.push_back(evidence_of(*p.first, "latest committed value of the source", p.second));
+      }
       d.explanation =
           "Two or more sources report widely divergent committed-byte values for "
           "the same domain, suggesting a mapping or unit mismatch. This is a "
@@ -627,8 +680,8 @@ std::vector<Correlation> run_correlations(
     const std::vector<Diagnostic>& diagnostics) {
   std::vector<Correlation> out;
   // Estimate allocation-rate vs free-capacity correlation from the span.
-  std::map<DomainId, std::vector<double>> alloc_series;
-  std::map<DomainId, std::vector<double>> free_series;
+  std::map<DomainId, std::vector<std::pair<double, ObservationId>>> alloc_series;
+  std::map<DomainId, std::vector<std::pair<double, ObservationId>>> free_series;
   for (const auto& obs : span) {
     if (!is_metric(obs)) {
       continue;
@@ -638,9 +691,9 @@ std::vector<Correlation> run_correlations(
       continue;
     }
     if (metric_kind(obs) == MemoryKind::kAllocated) {
-      alloc_series[obs.domain].push_back(*v);
+      alloc_series[obs.domain].push_back({*v, obs.id});
     } else if (metric_kind(obs) == MemoryKind::kAvailable) {
-      free_series[obs.domain].push_back(*v);
+      free_series[obs.domain].push_back({*v, obs.id});
     }
   }
   for (const auto& kv : alloc_series) {
@@ -656,11 +709,16 @@ std::vector<Correlation> run_correlations(
     const std::size_t n = std::min(alloc.size(), free.size());
     double sum_xy = 0, sum_x = 0, sum_y = 0, sum_x2 = 0, sum_y2 = 0;
     for (std::size_t i = 0; i < n; ++i) {
-      sum_x += alloc[i];
-      sum_y += free[i];
-      sum_xy += alloc[i] * free[i];
-      sum_x2 += alloc[i] * alloc[i];
-      sum_y2 += free[i] * free[i];
+      // Counted from the first value. The squares of plain byte counts do not
+      // fit a double, and what rounding leaves of two series that never move
+      // looks like a correlation between them.
+      const double x = alloc[i].first - alloc.front().first;
+      const double y = free[i].first - free.front().first;
+      sum_x += x;
+      sum_y += y;
+      sum_xy += x * y;
+      sum_x2 += x * x;
+      sum_y2 += y * y;
     }
     const double denom = std::sqrt((n * sum_x2 - sum_x * sum_x) *
                                    (n * sum_y2 - sum_y * sum_y));
@@ -679,6 +737,10 @@ std::vector<Correlation> run_correlations(
           "). This is an evidence-based CORRELATION; it is not a claim of "
           "causation.";
       c.confidence = Confidence{std::min(0.9, std::fabs(corr))};
+      for (std::size_t i = 0; i < n; ++i) {
+        c.observations.push_back(alloc[i].second);
+        c.observations.push_back(free[i].second);
+      }
       c.limitations.push_back("Correlation, not causation.");
       c.limitations.push_back("Uses a bounded span; results may not generalize.");
       out.push_back(std::move(c));
@@ -720,6 +782,9 @@ struct Observatory::Impl {
 
   std::unordered_map<SourceId, SourceInfo, IdHash<SourceTag>> sources_;
   ArrivalMap arrivals_;
+  // Who produces for each source and how: given at registration, then by the
+  // observations.
+  std::unordered_map<SourceId, Provenance, IdHash<SourceTag>> provenance_;
   std::unordered_map<DomainId, MemoryDomain, IdHash<DomainTag>> domains_;
 
   AccountingCounters counters_;
@@ -782,6 +847,11 @@ Result<SourceId> Observatory::register_source(const SourceDescriptor& desc) {
   info.kind = desc.kind;
   info.health = SourceHealth::kUnknown;
   impl_->sources_.emplace(id, std::move(info));
+  Provenance& known = impl_->provenance_[id];
+  known.source = id;
+  known.source_name = desc.name;
+  known.provider_version = desc.provider_version.value_or(std::string());
+  known.machine_id = desc.machine_id;
   return ok(id);
 }
 
@@ -876,7 +946,7 @@ IngestResult Observatory::observe(Observation observation) {
   IngestResult result;
   result.id = observation.id;
 
-  std::vector<SubscriberFn> fns;
+  std::vector<std::pair<SubscriptionId, SubscriberFn>> fns;
   Observation dispatch_obs;
 
   {
@@ -966,6 +1036,9 @@ IngestResult Observatory::observe(Observation observation) {
                       : "ephemeral-" + std::to_string(observation.source.value());
       info.kind = "ephemeral";
       info.health = SourceHealth::kUnknown;
+      Provenance& first = impl_->provenance_[observation.source];
+      first.source = observation.source;
+      first.source_name = info.name;
       src_it = impl_->sources_.emplace(observation.source, std::move(info)).first;
     }
     SourceInfo& source = src_it->second;
@@ -976,6 +1049,14 @@ IngestResult Observatory::observe(Observation observation) {
         ++source.generation_rollovers;
       }
       source.generation = observation.generation;
+      source.last_generation_change = MonotonicTimestamp::now();
+    }
+
+    Provenance& known = impl_->provenance_[source.id];
+    known.mechanism = observation.provenance.mechanism;
+    known.synthetic = observation.provenance.synthetic;
+    if (!observation.provenance.provider_version.empty()) {
+      known.provider_version = observation.provenance.provider_version;
     }
 
     if (supplied_id && impl_->config.deduplicate_ids) {
@@ -1020,6 +1101,7 @@ IngestResult Observatory::observe(Observation observation) {
       source.events_ingested += 1;
       source.last_event = stamp;
     }
+    const bool late = source.last_observation_known && stamp < source.last_observation;
     source.last_observation = stamp;
     source.last_observation_known = true;
     if (!source.first_observation) {
@@ -1027,6 +1109,16 @@ IngestResult Observatory::observe(Observation observation) {
     }
     if (source.health == SourceHealth::kUnknown) {
       source.health = SourceHealth::kHealthy;
+    }
+    // An observation that says its provider is failing is no sign of health. A
+    // failure that arrives late is over already.
+    if (const auto* e = std::get_if<Event>(&dispatch_obs.payload)) {
+      if (e->type == EventType::kProviderUnavailable && !late) {
+        source.health = SourceHealth::kFailed;
+      } else if (e->type == EventType::kProviderRecovered &&
+                 source.health == SourceHealth::kFailed) {
+        source.health = SourceHealth::kHealthy;
+      }
     }
     impl_->arrivals_[source.id] = MonotonicTimestamp::now();
 
@@ -1036,7 +1128,7 @@ IngestResult Observatory::observe(Observation observation) {
     std::lock_guard<std::mutex> slock(impl_->sub_mutex_);
     fns.reserve(impl_->subscribers_.size());
     for (const auto& kv : impl_->subscribers_) {
-      fns.push_back(kv.second);
+      fns.emplace_back(kv.first, kv.second);
     }
 
     result.outcome = IngestOutcome::kAccepted;
@@ -1045,7 +1137,15 @@ IngestResult Observatory::observe(Observation observation) {
   // Dispatch OUTSIDE the history lock and outside the subscriber lock. A
   // subscriber that throws does not take the ingestion result, or the other
   // subscribers' delivery, down with it.
-  for (const auto& fn : fns) {
+  for (const auto& [subscription, fn] : fns) {
+    {
+      // A subscriber called before this one may have unsubscribed it and closed
+      // what it calls into.
+      std::lock_guard<std::mutex> slock(impl_->sub_mutex_);
+      if (impl_->subscribers_.count(subscription) == 0) {
+        continue;
+      }
+    }
     try {
       fn(dispatch_obs);
     } catch (...) {
@@ -1218,9 +1318,14 @@ Result<Snapshot> Observatory::snapshot(const SnapshotFilter& filter) const {
     // order deciding between equal timestamps. whole_system takes precedence
     // over the per-domain and per-source subsets.
     std::map<DomainId, std::pair<MonotonicTimestamp, DomainState>> latest_domains;
+    BoundedAggregator confidence;
     for (const auto& obs : impl_->history_) {
       if (!filter.whole_system && filter.source && obs.source != *filter.source) {
         continue;
+      }
+      const Confidence& c = obs.confidence.valid() ? obs.confidence : obs.provenance.confidence;
+      if (c.valid() && (filter.whole_system || !filter.domain || obs.domain == *filter.domain)) {
+        confidence.add(c.score());
       }
       if (const auto* ds = std::get_if<DomainState>(&obs.payload)) {
         auto found = latest_domains.find(obs.domain);
@@ -1239,9 +1344,14 @@ Result<Snapshot> Observatory::snapshot(const SnapshotFilter& filter) const {
       snap.domains.push_back(kv.second.second);
       snap.domains.back().domain = kv.first;  // which a producer may have left out
     }
+    // The mean of what is known; unknown when no observation states any.
+    if (const auto mean = confidence.to_aggregate().mean) {
+      snap.confidence_summary = Confidence{*mean};
+    }
 
     for (const auto& kv : impl_->sources_) {
       snap.sources.push_back(kv.second);
+      snap.provenance_summary.push_back(impl_->provenance_[kv.first]);
     }
     arrivals = impl_->arrivals_;
 
@@ -1271,17 +1381,7 @@ Result<Snapshot> Observatory::snapshot(const SnapshotFilter& filter) const {
                                               now);
   }
 
-  // Provenance/confidence/freshness summary from the active sources.
-  for (const auto& si : snap.sources) {
-    Provenance p;
-    p.source = si.id;
-    p.source_name = si.name;
-    p.provider_version = si.kind;
-    p.mechanism = ObservationMechanism::kLive;
-    snap.provenance_summary.push_back(std::move(p));
-  }
-  snap.confidence_summary = Confidence{0.5};
-  snap.freshness_summary = Freshness{};
+  // The snapshot is as fresh as the source it covers that was heard from last.
   // A source counts as stale when it is marked so, or when it has been silent
   // for longer than the staleness rule allows (the rule the diagnostics use).
   for (const auto& si : snap.sources) {
@@ -1291,6 +1391,11 @@ Result<Snapshot> Observatory::snapshot(const SnapshotFilter& filter) const {
     if (si.health == SourceHealth::kStale || si.health == SourceHealth::kFailed ||
         silent_too_long) {
       ++snap.stale_sources;
+    }
+    const bool covered = filter.whole_system || !filter.source || si.id == *filter.source;
+    if (covered && silence &&
+        (!snap.freshness_summary.age || *silence < *snap.freshness_summary.age)) {
+      snap.freshness_summary = Freshness{silence, silent_too_long};
     }
   }
   return ok(std::move(snap));
@@ -1428,12 +1533,21 @@ Result<Trace> Observatory::capture_trace() const {
   trace.id = TraceId{impl_->next_trace_id++};
   trace.version = kTraceFormatVersion;
   trace.session = impl_->session;
-  trace.capture_mechanism = "live";
   for (const auto& obs : impl_->history_) {
     TraceRecord record;
     record.observation = obs;
     trace.records.push_back(std::move(record));
   }
+  // How its observations were produced.
+  ObservationMechanism mechanism = ObservationMechanism::kLive;
+  bool mixed = false;
+  if (!impl_->history_.empty()) {
+    mechanism = impl_->history_.front().provenance.mechanism;
+    for (const auto& obs : impl_->history_) {
+      mixed = mixed || obs.provenance.mechanism != mechanism;
+    }
+  }
+  trace.capture_mechanism = mixed ? "mixed" : to_string(mechanism);
   return ok(std::move(trace));
 }
 
@@ -1456,6 +1570,7 @@ Result<Report> Observatory::make_report() const {
     report.counters = impl_->counters_;
     for (const auto& kv : impl_->sources_) {
       report.sources.push_back(kv.second);
+      report.provenance.push_back(impl_->provenance_[kv.first]);
     }
     for (const auto& kv : impl_->domains_) {
       report.domains.push_back(kv.second);
@@ -1507,14 +1622,6 @@ Result<Report> Observatory::make_report() const {
     report.timeline_excerpt = std::move(tl.value());
   }
 
-  for (const auto& si : report.sources) {
-    Provenance p;
-    p.source = si.id;
-    p.source_name = si.name;
-    p.provider_version = si.kind;
-    report.provenance.push_back(std::move(p));
-  }
-
   report.limitations.push_back(
       "Snapshots are ingestion-consistent/best-effort, not globally atomic.");
   report.limitations.push_back(
@@ -1537,10 +1644,11 @@ ReplayResult replay_trace(Observatory& observatory, const Trace& trace,
   SourceDescriptor sd;
   sd.name = "replay";
   sd.kind = "replay";
-  auto src_res = observatory.register_source(sd);
-  // Without a source of its own nothing is replayed: any other id could belong
-  // to a live source, whose history the recording would then become part of.
-  const SourceId source = src_res.ok() ? src_res.value() : SourceId{};
+  // Each recorded source is replayed as a source of its own: generations, order
+  // and divergence are judged per source. Without one nothing is replayed: any
+  // other id could belong to a live source, whose history the recording would
+  // then become part of.
+  std::unordered_map<SourceId, SourceId, IdHash<SourceTag>> replayed_as;
   const bool paced = !options.accelerated || options.preserve_relative_timing;
 
   ReplayResult result;
@@ -1557,7 +1665,12 @@ ReplayResult replay_trace(Observatory& observatory, const Trace& trace,
       if (gap.nanoseconds() > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(gap.nanoseconds()));
     }
     obs.id = ObservationId{};  // let the observatory mint ids for replayed input.
-    obs.source = source;
+    const auto [source, first_seen] = replayed_as.try_emplace(obs.source);
+    if (first_seen) {
+      auto registered = observatory.register_source(sd);
+      if (registered.ok()) source->second = registered.value();
+    }
+    obs.source = source->second;
     // What is ingested here is a replay of a recording, not a live measurement.
     obs.provenance.mechanism = ObservationMechanism::kReplayed;
     if (options.include_wall_times) {

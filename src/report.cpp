@@ -4,6 +4,7 @@
 #include "memory_observatory/report.h"
 
 #include <cmath>
+#include <locale>
 #include <sstream>
 
 namespace memory_observatory {
@@ -33,9 +34,11 @@ std::string json_escape(std::string_view s) {
 }
 
 // JSON numbers: NaN/Infinity are encoded as null (documented representation).
+// JSON and CSV are written the same way whatever the locale of the program is.
 std::string jnum(std::optional<double> v) {
   if (!v || !std::isfinite(*v)) return "null";
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os.setf(std::ios::fixed);
   os.precision(3);
   os << *v;
@@ -45,6 +48,7 @@ std::string jnum(std::optional<double> v) {
 std::string jnum(double v) {
   if (!std::isfinite(v)) return "null";
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os.setf(std::ios::fixed);
   os.precision(3);
   os << v;
@@ -131,6 +135,7 @@ std::string render_report_text(const Report& report) {
 
 std::string render_report_json(const Report& report) {
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os << "{";
   os << "\"title\":\"" << json_escape(report.title) << "\",";
   os << "\"version\":\"" << json_escape(report.version) << "\",";
@@ -213,6 +218,7 @@ std::string render_report_json(const Report& report) {
 
 std::string render_report_csv(const Report& report) {
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os << "metric,count,min,max,mean,p50,p90,p95,p99\n";
   for (const auto& ms : report.metric_summaries) {
     os << to_string(ms.kind) << "," << ms.sample_count << ","

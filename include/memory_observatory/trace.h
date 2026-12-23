@@ -45,7 +45,7 @@ struct Trace {
   std::string capture_toolchain;
   std::string capture_os;
   std::string capture_arch;
-  std::string capture_mechanism;  // live / synthetic / injected / external
+  std::string capture_mechanism;  // live / synthetic / replayed / injected / external / mixed
 
   [[nodiscard]] bool empty() const noexcept { return records.empty(); }
   [[nodiscard]] std::size_t size() const noexcept { return records.size(); }
